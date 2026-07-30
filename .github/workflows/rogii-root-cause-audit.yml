@@ -1,0 +1,124 @@
+name: ROGII root-cause audit
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install 'numpy<2.1' 'pandas<2.3' 'scipy<1.15' 'scikit-learn<1.7' 'lightgbm<4.7' 'numba<0.62'
+
+      - name: Download and unpack competition data
+        run: |
+          mkdir -p dataset results
+          curl -L --fail --retry 5 --retry-delay 5 \
+            -o dataset/rogii.zip \
+            'https://github.com/aanshul1215/rogi/releases/download/v1/rogii-wellbore-geology-prediction.zip'
+          unzip -q dataset/rogii.zip -d dataset/unpacked
+          ROOT="$(dirname "$(find dataset/unpacked -type d -name train | head -n 1)")"
+          test -n "$ROOT"
+          test -d "$ROOT/train"
+          echo "DATA_ROOT=$ROOT" >> "$GITHUB_ENV"
+          sudo mkdir -p /kaggle/input/competitions
+          sudo ln -s "$GITHUB_WORKSPACE/$ROOT" /kaggle/input/competitions/rogii-wellbore-geology-prediction
+          echo "Horizontal wells: $(find "$ROOT/train" -name '*__horizontal_well.csv' | wc -l)"
+
+      - name: Fetch and reduce the public sequential-stacker reference
+        run: |
+          curl -L --fail \
+            -o run_v8_audit.py \
+            'https://raw.githubusercontent.com/tejgluth/rogii-kaggle/844674605db19ca843d74f4f6017bce7eb658298/kaggle_public_v8_gold/rogii-wellbore-v8-gold.py'
+          python - <<'PY'
+          from pathlib import Path
+          p = Path('run_v8_audit.py')
+          s = p.read_text()
+
+          # Keep the architecture being tested, but make the all-well audit fit a
+          # standard GitHub runner.  Every fourth suffix row is retained; because
+          # TVT is smooth, this remains a close approximation to pooled row RMSE.
+          s = s.replace(
+              "df = df[df['is_eval'] == 1].copy()",
+              "df = df[df['is_eval'] == 1].iloc[::4].copy()"
+          )
+          s = s.replace('N_FOLD = 5', 'N_FOLD = 3')
+          s = s.replace('gkf = GroupKFold(n_splits=5)', 'gkf = GroupKFold(n_splits=3)')
+          s = s.replace(
+              "zip([42,7,123],[0.025,0.020,0.030])",
+              "zip([42],[0.04])"
+          )
+          s = s.replace('n_estimators=3000', 'n_estimators=700')
+          s = s.replace('early_stopping(150', 'early_stopping(75')
+          s = s.replace('N=200, seed=42', 'N=96, seed=42')
+
+          marker = 'print(f"XGBoost={HAS_XGB}  CatBoost={HAS_CB}  Numba={HAS_NUMBA}")'
+          s = s.replace(
+              marker,
+              'HAS_XGB = False\nHAS_CB = False\n' + marker
+          )
+
+          marker = "y = train_eval[TARGET].astype('float32')"
+          s = s.replace(
+              marker,
+              marker + "\nprint(f'FLAT_SAMPLED_RMSE: {np.sqrt(np.mean(y.values**2)):.6f}')"
+          )
+
+          p.write_text(s)
+          PY
+
+      - name: Run all-well sequential stacker audit
+        run: |
+          set -o pipefail
+          python run_v8_audit.py 2>&1 | tee results/run.log
+
+      - name: Parse metrics
+        if: always()
+        run: |
+          python - <<'PY'
+          import json, re
+          from pathlib import Path
+          text = Path('results/run.log').read_text(errors='replace') if Path('results/run.log').exists() else ''
+          def grab(pattern):
+              m = re.search(pattern, text)
+              return float(m.group(1)) if m else None
+          metrics = {
+              'flat_sampled_rmse': grab(r'FLAT_SAMPLED_RMSE:\s*([0-9.]+)'),
+              'lgb_oof_rmse': grab(r'\[lgb seed=42\] OOF RMSE:\s*([0-9.]+)'),
+              'blend_oof_rmse': grab(r'Blend RMSE:\s*([0-9.]+)'),
+              'postprocessed_oof_rmse': grab(r'Best PP:.*RMSE=([0-9.]+)'),
+              'train_eval_rows': grab(r'Train eval rows:\s*([0-9.]+)'),
+          }
+          if metrics['flat_sampled_rmse'] and metrics['postprocessed_oof_rmse']:
+              metrics['absolute_improvement_vs_flat'] = metrics['flat_sampled_rmse'] - metrics['postprocessed_oof_rmse']
+              metrics['relative_rmse_reduction_pct'] = 100.0 * metrics['absolute_improvement_vs_flat'] / metrics['flat_sampled_rmse']
+          Path('results/metrics.json').write_text(json.dumps(metrics, indent=2))
+          print(json.dumps(metrics, indent=2))
+          PY
+
+      - name: Upload audit outputs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rogii-root-cause-audit
+          path: |
+            results/
+            submission.csv
+            run_v8_audit.py
+          if-no-files-found: warn
+          retention-days: 7
